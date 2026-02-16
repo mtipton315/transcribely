@@ -5,11 +5,13 @@ import { Toaster } from "@/components/ui/toaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import NotFound from "@/pages/not-found";
 import Home from "@/pages/home";
+import TranscriptionDetail from "@/pages/transcription-detail";
 
 function Router() {
   return (
     <Switch>
       <Route path="/" component={Home} />
+      <Route path="/transcription/:id" component={TranscriptionDetail} />
       <Route component={NotFound} />
     </Switch>
   );
