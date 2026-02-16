@@ -86,3 +86,17 @@ The storage layer uses an interface pattern (`IStorage`) implemented by `Databas
 - **OpenAI API** (via Replit AI Integrations proxy) — Whisper for transcription, GPT for chat, gpt-image-1 for image generation
 - **PostgreSQL** — Primary database
 - **Google Fonts** — DM Sans, Fira Code, Geist Mono, Architects Daughter font families
+- **gram-grabberz.vercel.app** — Proxy API for Instagram video extraction (works from Vercel IPs when Instagram blocks direct cloud access)
+
+## Download Chain (server/routes.ts)
+Audio download uses a multi-fallback strategy:
+1. **yt-dlp** — Primary method, works for YouTube, Vimeo, and many platforms
+2. **Instagram API extraction** — For Instagram URLs only: tries direct GraphQL API, then gram-grabberz proxy with 3 retries
+3. **Cobalt API** — Optional fallback if `COBALT_API_URL` is configured
+4. **Web scraping** — Last resort, fetches page HTML and extracts video URLs with session cookies
+
+### Instagram Limitations
+- Instagram aggressively blocks server-side access from cloud IPs (returns 401 "require_login")
+- Direct GraphQL API and yt-dlp both fail from Replit's IP range
+- gram-grabberz proxy works via Vercel IPs but has rate limits (resets after a few minutes)
+- Instagram CDN URLs are session-locked; downloads require matching cookies/headers

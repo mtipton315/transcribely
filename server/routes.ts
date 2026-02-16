@@ -11,6 +11,7 @@ import OpenAI, { toFile } from "openai";
 import { z } from "zod";
 import https from "https";
 import http from "http";
+import querystring from "querystring";
 
 const submitUrlSchema = z.object({
   url: z.string().url("Please provide a valid URL"),
@@ -115,7 +116,12 @@ function fetchUrl(url: string): Promise<string> {
 function downloadFile(url: string, dest: string): Promise<void> {
   return new Promise((resolve, reject) => {
     const client = url.startsWith("https") ? https : http;
-    const req = client.get(url, { headers: { "User-Agent": BROWSER_UA } }, (res) => {
+    const headers: Record<string, string> = { "User-Agent": BROWSER_UA };
+    if (url.includes("cdninstagram.com") || url.includes("fbcdn.net")) {
+      headers["Referer"] = "https://www.instagram.com/";
+      headers["Origin"] = "https://www.instagram.com";
+    }
+    const req = client.get(url, { headers }, (res) => {
       if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         if (!isSafeRedirect(res.headers.location)) return reject(new Error("Unsafe redirect blocked"));
         return downloadFile(res.headers.location, dest).then(resolve).catch(reject);
@@ -418,6 +424,54 @@ function normalizeFacebookUrl(url: string): string {
   return url;
 }
 
+function fetchUrlWithCookies(url: string): Promise<{ html: string; cookies: string }> {
+  return new Promise((resolve, reject) => {
+    const client = url.startsWith("https") ? https : http;
+    const req = client.get(url, { headers: BROWSER_HEADERS }, (res) => {
+      if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        if (!isSafeRedirect(res.headers.location)) return reject(new Error("Unsafe redirect blocked"));
+        return fetchUrlWithCookies(res.headers.location).then(resolve).catch(reject);
+      }
+      const cookies = (res.headers["set-cookie"] || []).map((c) => c.split(";")[0]).join("; ");
+      let data = "";
+      res.on("data", (chunk) => { data += chunk; });
+      res.on("end", () => resolve({ html: data, cookies }));
+      res.on("error", reject);
+    });
+    req.on("error", reject);
+    req.setTimeout(15000, () => { req.destroy(); reject(new Error("Request timed out")); });
+  });
+}
+
+function downloadFileWithCookies(url: string, dest: string, cookies: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const client = url.startsWith("https") ? https : http;
+    const headers: Record<string, string> = {
+      "User-Agent": BROWSER_UA,
+      "Cookie": cookies,
+    };
+    if (url.includes("cdninstagram.com") || url.includes("fbcdn.net")) {
+      headers["Referer"] = "https://www.instagram.com/";
+      headers["Origin"] = "https://www.instagram.com";
+    }
+    const req = client.get(url, { headers }, (res) => {
+      if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        if (!isSafeRedirect(res.headers.location)) return reject(new Error("Unsafe redirect blocked"));
+        return downloadFileWithCookies(res.headers.location, dest, cookies).then(resolve).catch(reject);
+      }
+      if (res.statusCode && res.statusCode >= 400) {
+        return reject(new Error(`HTTP ${res.statusCode}`));
+      }
+      const stream = createWriteStream(dest);
+      res.pipe(stream);
+      stream.on("finish", () => { stream.close(); resolve(); });
+      stream.on("error", reject);
+    });
+    req.on("error", reject);
+    req.setTimeout(120000, () => { req.destroy(); reject(new Error("Download timed out")); });
+  });
+}
+
 async function downloadAudioViaScraping(url: string): Promise<{ audioPath: string; title: string }> {
   let fetchTargetUrl = url;
   
@@ -426,7 +480,7 @@ async function downloadAudioViaScraping(url: string): Promise<{ audioPath: strin
     console.log(`Facebook URL detected, normalized to: ${fetchTargetUrl}`);
   }
 
-  const html = await fetchUrl(fetchTargetUrl);
+  const { html, cookies } = await fetchUrlWithCookies(fetchTargetUrl);
   const videoUrl = extractVideoUrlFromHtml(html);
   if (!videoUrl) {
     throw new Error("Could not find a video on this page. The platform may not be supported.");
@@ -438,7 +492,225 @@ async function downloadAudioViaScraping(url: string): Promise<{ audioPath: strin
   const audioPath = join(tmpdir(), `audio-${randomUUID()}.wav`);
 
   try {
-    await downloadFile(videoUrl, tmpVideo);
+    await downloadFileWithCookies(videoUrl, tmpVideo, cookies);
+    await convertToWav(tmpVideo, audioPath);
+  } finally {
+    await unlink(tmpVideo).catch(() => {});
+  }
+
+  return { audioPath, title };
+}
+
+function extractInstagramShortcode(url: string): string | null {
+  try {
+    const pathname = new URL(url).pathname;
+    const match = pathname.match(/\/(p|reel|reels|tv)\/([A-Za-z0-9_-]+)/);
+    return match ? match[2] : null;
+  } catch {
+    return null;
+  }
+}
+
+function isInstagramUrl(url: string): boolean {
+  try {
+    return new URL(url).hostname.toLowerCase().includes("instagram.com");
+  } catch {
+    return false;
+  }
+}
+
+function makeInstagramGraphQLRequest(shortcode: string, cookies: string, csrfToken: string, lsd: string): Promise<{ videoUrl: string; title: string; owner: string }> {
+  const body = querystring.stringify({
+    av: "0",
+    __d: "www",
+    __user: "0",
+    __a: "1",
+    __req: "3",
+    dpr: "2",
+    __ccg: "GOOD",
+    __comet_req: "7",
+    lsd: lsd,
+    jazoest: "2" + String(Array.from(csrfToken).reduce((a: number, b: string) => a + b.charCodeAt(0), 0)),
+    fb_api_caller_class: "RelayModern",
+    fb_api_req_friendly_name: "PolarisPostActionLoadPostQueryQuery",
+    variables: JSON.stringify({
+      shortcode: shortcode,
+      fetch_tagged_user_count: null,
+      hoisted_comment_id: null,
+      hoisted_reply_id: null,
+    }),
+    server_timestamps: true,
+    doc_id: "8845758582119845",
+  });
+
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        hostname: "www.instagram.com",
+        path: "/graphql/query",
+        method: "POST",
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Linux; Android 11; SAMSUNG SM-G973U) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/14.2 Chrome/87.0.4280.141 Mobile Safari/537.36",
+          "Accept": "*/*",
+          "Accept-Language": "en-US,en;q=0.5",
+          "Content-Type": "application/x-www-form-urlencoded",
+          "X-FB-Friendly-Name": "PolarisPostActionLoadPostQueryQuery",
+          "X-CSRFToken": csrfToken,
+          "X-IG-App-ID": "936619743392459",
+          "X-FB-LSD": lsd,
+          "X-ASBD-ID": "359341",
+          "X-IG-WWW-Claim": "0",
+          "Sec-Fetch-Dest": "empty",
+          "Sec-Fetch-Mode": "cors",
+          "Sec-Fetch-Site": "same-origin",
+          "Origin": "https://www.instagram.com",
+          "Referer": `https://www.instagram.com/p/${shortcode}/`,
+          "Cookie": cookies,
+          "Content-Length": String(Buffer.byteLength(body)),
+        },
+      },
+      (res) => {
+        let data = "";
+        res.on("data", (chunk) => { data += chunk; });
+        res.on("end", () => {
+          try {
+            const json = JSON.parse(data);
+            const media = json?.data?.xdt_shortcode_media;
+            if (media && media.is_video && media.video_url) {
+              resolve({
+                videoUrl: media.video_url,
+                title: media.title || `${media.owner?.username || "Instagram"} - Reel`,
+                owner: media.owner?.username || "",
+              });
+            } else if (json?.require_login || json?.message?.includes("login")) {
+              reject(new Error("Instagram requires login"));
+            } else {
+              reject(new Error("No video data in Instagram response"));
+            }
+          } catch {
+            reject(new Error("Failed to parse Instagram response"));
+          }
+        });
+        res.on("error", reject);
+      }
+    );
+    req.on("error", reject);
+    req.setTimeout(15000, () => { req.destroy(); reject(new Error("Instagram request timed out")); });
+    req.write(body);
+    req.end();
+  });
+}
+
+function fetchInstagramProxyData(shortcode: string): Promise<{ videoUrl: string; title: string }> {
+  return new Promise((resolve, reject) => {
+    https.get(
+      {
+        hostname: "gram-grabberz.vercel.app",
+        path: `/api/instagram/p/${shortcode}`,
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          "Accept": "application/json",
+        },
+      },
+      (res) => {
+        let data = "";
+        res.on("data", (chunk) => { data += chunk; });
+        res.on("end", () => {
+          try {
+            const json = JSON.parse(data);
+            if (json.error) {
+              reject(new Error(`Instagram proxy error: ${json.error}`));
+              return;
+            }
+            const media = json?.data?.xdt_shortcode_media;
+            if (media && media.is_video && media.video_url) {
+              resolve({
+                videoUrl: media.video_url,
+                title: media.title || `${media.owner?.username || "Instagram"} - Reel`,
+              });
+            } else {
+              reject(new Error("No video data from proxy"));
+            }
+          } catch {
+            reject(new Error("Failed to parse proxy response"));
+          }
+        });
+        res.on("error", reject);
+      }
+    ).on("error", reject);
+  });
+}
+
+async function downloadAudioViaInstagramAPI(url: string): Promise<{ audioPath: string; title: string }> {
+  const shortcode = extractInstagramShortcode(url);
+  if (!shortcode) throw new Error("Could not extract Instagram shortcode");
+
+  console.log(`Instagram shortcode: ${shortcode}`);
+
+  let videoUrl: string | null = null;
+  let title = "Instagram Video";
+
+  const pageData = await new Promise<{ cookies: string; html: string }>((resolve, reject) => {
+    https.get(
+      `https://www.instagram.com/reel/${shortcode}/`,
+      {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "en-US,en;q=0.5",
+          "Accept-Encoding": "identity",
+        },
+      },
+      (res) => {
+        const cookies = (res.headers["set-cookie"] || []).map((c) => c.split(";")[0]).join("; ");
+        let html = "";
+        res.on("data", (chunk) => { html += chunk; });
+        res.on("end", () => resolve({ cookies, html }));
+        res.on("error", reject);
+      }
+    ).on("error", reject);
+  });
+
+  const csrfMatch = pageData.cookies.match(/csrftoken=([^;,\s]+)/);
+  const csrfToken = csrfMatch ? csrfMatch[1] : "";
+  const lsdMatch = pageData.html.match(/"LSD",\[\],\{"token":"([^"]+)"\}/) ||
+    pageData.html.match(/"lsd":"([^"]+)"/);
+  const lsd = lsdMatch ? lsdMatch[1] : "";
+
+  try {
+    const result = await makeInstagramGraphQLRequest(shortcode, pageData.cookies, csrfToken, lsd);
+    videoUrl = result.videoUrl;
+    title = result.title;
+    console.log(`Instagram GraphQL success: ${title}`);
+  } catch (graphqlError: any) {
+    console.log(`Instagram direct GraphQL failed: ${graphqlError.message}, trying proxy API...`);
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        if (attempt > 0) {
+          console.log(`Proxy retry attempt ${attempt + 1}/3 after ${attempt * 5}s delay...`);
+          await new Promise(r => setTimeout(r, attempt * 5000));
+        }
+        const proxyResult = await fetchInstagramProxyData(shortcode);
+        videoUrl = proxyResult.videoUrl;
+        title = proxyResult.title;
+        console.log(`Instagram proxy API success: ${title}`);
+        break;
+      } catch (proxyError: any) {
+        console.log(`Proxy attempt ${attempt + 1} failed: ${proxyError.message}`);
+        if (attempt === 2) throw proxyError;
+        if (!proxyError.message.includes("tooManyRequests")) throw proxyError;
+      }
+    }
+  }
+
+  if (!videoUrl) throw new Error("Could not get Instagram video URL");
+
+  const tmpVideo = join(tmpdir(), `ig-${randomUUID()}.mp4`);
+  const audioPath = join(tmpdir(), `audio-${randomUUID()}.wav`);
+
+  try {
+    await downloadFileWithCookies(videoUrl, tmpVideo, pageData.cookies);
     await convertToWav(tmpVideo, audioPath);
   } finally {
     await unlink(tmpVideo).catch(() => {});
@@ -467,7 +739,7 @@ function getPlatformErrorMessage(url: string): string {
 
   switch (platform) {
     case "Instagram":
-      return "Instagram requires users to be logged in to view most content. This is a restriction Instagram enforces on all server-side access. Try copying the video to YouTube or another public platform, then paste that link here instead.";
+      return "Instagram is temporarily limiting access. This usually resolves within a few minutes. Please try again shortly, or copy the video to YouTube and paste that link here instead.";
     case "Facebook":
       return "Facebook restricts most video content to logged-in users. Try sharing the video publicly or uploading it to YouTube, then paste that link here.";
     case "TikTok":
@@ -486,6 +758,15 @@ async function downloadAudio(url: string): Promise<{ audioPath: string; title: s
     return await downloadAudioViaYtdlp(url);
   } catch (ytdlpError: any) {
     console.log(`yt-dlp failed: ${ytdlpError.message?.slice(0, 150)}`);
+
+    if (isInstagramUrl(url)) {
+      try {
+        console.log("Trying Instagram API extraction...");
+        return await downloadAudioViaInstagramAPI(url);
+      } catch (igError: any) {
+        console.log(`Instagram API failed: ${igError.message?.slice(0, 150)}`);
+      }
+    }
 
     if (process.env.COBALT_API_URL) {
       try {
