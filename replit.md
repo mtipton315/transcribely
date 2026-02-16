@@ -74,6 +74,10 @@ The storage layer uses an interface pattern (`IStorage`) implemented by `Databas
 - `AI_INTEGRATIONS_OPENAI_API_KEY` — OpenAI API key (via Replit AI Integrations)
 - `AI_INTEGRATIONS_OPENAI_BASE_URL` — OpenAI API base URL (Replit proxy)
 
+## Optional Environment Variables
+- `COBALT_API_URL` — URL of a cobalt.tools API instance for fallback video downloading (e.g., `https://your-cobalt-instance.com/`)
+- `COBALT_API_KEY` — API key for the cobalt instance (if required by the instance)
+
 ## System Dependencies
 - `yt-dlp` — Command-line tool for downloading audio from video URLs
 - `ffmpeg` — Used by yt-dlp for audio format conversion (WAV, 16kHz mono)
