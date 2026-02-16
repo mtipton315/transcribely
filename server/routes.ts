@@ -2,12 +2,15 @@ import type { Express } from "express";
 import { createServer, type Server } from "http";
 import { storage } from "./storage";
 import { spawn } from "child_process";
-import { unlink, readFile, stat } from "fs/promises";
+import { unlink, readFile, stat, writeFile } from "fs/promises";
+import { createWriteStream } from "fs";
 import { randomUUID } from "crypto";
 import { tmpdir } from "os";
 import { join } from "path";
 import OpenAI, { toFile } from "openai";
 import { z } from "zod";
+import https from "https";
+import http from "http";
 
 const submitUrlSchema = z.object({
   url: z.string().url("Please provide a valid URL"),
@@ -20,10 +23,124 @@ const openai = new OpenAI({
 
 const MAX_AUDIO_SIZE = 24 * 1024 * 1024;
 
-async function downloadAudio(url: string): Promise<{ audioPath: string; title: string }> {
+const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+const BROWSER_HEADERS = {
+  "User-Agent": BROWSER_UA,
+  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.5",
+  "Sec-Fetch-Dest": "document",
+  "Sec-Fetch-Mode": "navigate",
+  "Sec-Fetch-Site": "none",
+};
+
+function fetchUrl(url: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const client = url.startsWith("https") ? https : http;
+    const req = client.get(url, { headers: BROWSER_HEADERS }, (res) => {
+      if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        return fetchUrl(res.headers.location).then(resolve).catch(reject);
+      }
+      let data = "";
+      res.on("data", (chunk) => { data += chunk; });
+      res.on("end", () => resolve(data));
+      res.on("error", reject);
+    });
+    req.on("error", reject);
+    req.setTimeout(15000, () => { req.destroy(); reject(new Error("Request timed out")); });
+  });
+}
+
+function downloadFile(url: string, dest: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const client = url.startsWith("https") ? https : http;
+    const req = client.get(url, { headers: { "User-Agent": BROWSER_UA } }, (res) => {
+      if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        return downloadFile(res.headers.location, dest).then(resolve).catch(reject);
+      }
+      if (res.statusCode && res.statusCode >= 400) {
+        return reject(new Error(`HTTP ${res.statusCode}`));
+      }
+      const stream = createWriteStream(dest);
+      res.pipe(stream);
+      stream.on("finish", () => { stream.close(); resolve(); });
+      stream.on("error", reject);
+    });
+    req.on("error", reject);
+    req.setTimeout(120000, () => { req.destroy(); reject(new Error("Download timed out")); });
+  });
+}
+
+function extractVideoUrlFromHtml(html: string): string | null {
+  const ogVideoMatch = html.match(/<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["']([^"']+)["']/i)
+    || html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:video(?::secure_url)?["']/i);
+  if (ogVideoMatch) return ogVideoMatch[1];
+
+  const videoVersionsMatch = html.match(/"video_versions"\s*:\s*\[.*?"url"\s*:\s*"([^"]+)"/);
+  if (videoVersionsMatch) {
+    return videoVersionsMatch[1].replace(/\\u0026/g, "&").replace(/\\\//g, "/").replace(/%253D/g, "%3D").replace(/\\u00253D/g, "=");
+  }
+
+  const videoSrcMatch = html.match(/"video_url"\s*:\s*"([^"]+)"/i)
+    || html.match(/"playback_url"\s*:\s*"([^"]+)"/i)
+    || html.match(/"contentUrl"\s*:\s*"([^"]+)"/i);
+  if (videoSrcMatch) {
+    return videoSrcMatch[1].replace(/\\u0026/g, "&").replace(/\\\//g, "/");
+  }
+
+  return null;
+}
+
+function extractTitleFromHtml(html: string): string {
+  const ogTitleMatch = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)
+    || html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:title["']/i);
+  if (ogTitleMatch) return decodeHtmlEntities(ogTitleMatch[1]);
+
+  const ogDescMatch = html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i)
+    || html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:description["']/i);
+  if (ogDescMatch) {
+    const desc = decodeHtmlEntities(ogDescMatch[1]);
+    return desc.length > 80 ? desc.slice(0, 80) + "..." : desc;
+  }
+
+  const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+  if (titleMatch) return decodeHtmlEntities(titleMatch[1].trim());
+
+  return "Untitled Video";
+}
+
+function decodeHtmlEntities(str: string): string {
+  return str
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&#x27;/g, "'")
+    .replace(/&#x2F;/g, "/");
+}
+
+function convertToWav(inputPath: string, outputPath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const proc = spawn("ffmpeg", [
+      "-i", inputPath,
+      "-ar", "16000",
+      "-ac", "1",
+      "-f", "wav",
+      "-y",
+      outputPath,
+    ]);
+    let stderr = "";
+    proc.stderr.on("data", (d) => { stderr += d.toString(); });
+    proc.on("close", (code) => code === 0 ? resolve() : reject(new Error(`ffmpeg conversion failed: ${stderr.slice(-200)}`)));
+    proc.on("error", reject);
+  });
+}
+
+async function downloadAudioViaYtdlp(url: string): Promise<{ audioPath: string; title: string }> {
   const outputPath = join(tmpdir(), `audio-${randomUUID()}.wav`);
   const titleResult = await new Promise<string>((resolve) => {
-    const proc = spawn("yt-dlp", ["--get-title", "--no-warnings", url]);
+    const proc = spawn("yt-dlp", ["--get-title", "--no-warnings", "--user-agent", BROWSER_UA, url]);
     let title = "";
     proc.stdout.on("data", (data) => { title += data.toString(); });
     proc.on("close", () => resolve(title.trim() || "Untitled Video"));
@@ -38,18 +155,55 @@ async function downloadAudio(url: string): Promise<{ audioPath: string; title: s
       "-o", outputPath.replace(".wav", ".%(ext)s"),
       "--no-playlist",
       "--no-warnings",
+      "--user-agent", BROWSER_UA,
       url,
     ]);
     let stderr = "";
     proc.stderr.on("data", (data) => { stderr += data.toString(); });
     proc.on("close", (code) => {
       if (code === 0) resolve();
-      else reject(new Error(`Download failed: ${stderr}`));
+      else reject(new Error(`yt-dlp failed: ${stderr}`));
     });
     proc.on("error", (err) => reject(err));
   });
 
   return { audioPath: outputPath, title: titleResult };
+}
+
+async function downloadAudioViaScraping(url: string): Promise<{ audioPath: string; title: string }> {
+  const html = await fetchUrl(url);
+  const videoUrl = extractVideoUrlFromHtml(html);
+  if (!videoUrl) {
+    throw new Error("Could not find a video on this page. The platform may not be supported.");
+  }
+
+  const title = extractTitleFromHtml(html);
+  const tmpVideo = join(tmpdir(), `video-${randomUUID()}.mp4`);
+  const audioPath = join(tmpdir(), `audio-${randomUUID()}.wav`);
+
+  try {
+    await downloadFile(videoUrl, tmpVideo);
+    await convertToWav(tmpVideo, audioPath);
+  } finally {
+    await unlink(tmpVideo).catch(() => {});
+  }
+
+  return { audioPath, title };
+}
+
+async function downloadAudio(url: string): Promise<{ audioPath: string; title: string }> {
+  try {
+    return await downloadAudioViaYtdlp(url);
+  } catch (ytdlpError: any) {
+    console.log(`yt-dlp failed, trying web scraping fallback: ${ytdlpError.message?.slice(0, 100)}`);
+    try {
+      return await downloadAudioViaScraping(url);
+    } catch (scrapeError: any) {
+      throw new Error(
+        `Could not access this video. The platform may require login or the URL may be invalid.`
+      );
+    }
+  }
 }
 
 async function splitAndTranscribe(audioPath: string): Promise<string> {
