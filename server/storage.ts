@@ -1,38 +1,38 @@
-import { type User, type InsertUser } from "@shared/schema";
-import { randomUUID } from "crypto";
-
-// modify the interface with any CRUD methods
-// you might need
+import { type Transcription, type InsertTranscription, transcriptions } from "@shared/schema";
+import { db } from "./db";
+import { eq, desc } from "drizzle-orm";
 
 export interface IStorage {
-  getUser(id: string): Promise<User | undefined>;
-  getUserByUsername(username: string): Promise<User | undefined>;
-  createUser(user: InsertUser): Promise<User>;
+  getTranscriptions(): Promise<Transcription[]>;
+  getTranscription(id: number): Promise<Transcription | undefined>;
+  createTranscription(data: InsertTranscription): Promise<Transcription>;
+  updateTranscription(id: number, data: Partial<InsertTranscription>): Promise<Transcription | undefined>;
+  deleteTranscription(id: number): Promise<void>;
 }
 
-export class MemStorage implements IStorage {
-  private users: Map<string, User>;
-
-  constructor() {
-    this.users = new Map();
+export class DatabaseStorage implements IStorage {
+  async getTranscriptions(): Promise<Transcription[]> {
+    return db.select().from(transcriptions).orderBy(desc(transcriptions.createdAt));
   }
 
-  async getUser(id: string): Promise<User | undefined> {
-    return this.users.get(id);
+  async getTranscription(id: number): Promise<Transcription | undefined> {
+    const [result] = await db.select().from(transcriptions).where(eq(transcriptions.id, id));
+    return result;
   }
 
-  async getUserByUsername(username: string): Promise<User | undefined> {
-    return Array.from(this.users.values()).find(
-      (user) => user.username === username,
-    );
+  async createTranscription(data: InsertTranscription): Promise<Transcription> {
+    const [result] = await db.insert(transcriptions).values(data).returning();
+    return result;
   }
 
-  async createUser(insertUser: InsertUser): Promise<User> {
-    const id = randomUUID();
-    const user: User = { ...insertUser, id };
-    this.users.set(id, user);
-    return user;
+  async updateTranscription(id: number, data: Partial<InsertTranscription>): Promise<Transcription | undefined> {
+    const [result] = await db.update(transcriptions).set(data).where(eq(transcriptions.id, id)).returning();
+    return result;
+  }
+
+  async deleteTranscription(id: number): Promise<void> {
+    await db.delete(transcriptions).where(eq(transcriptions.id, id));
   }
 }
 
-export const storage = new MemStorage();
+export const storage = new DatabaseStorage();
