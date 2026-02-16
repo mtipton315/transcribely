@@ -41,13 +41,15 @@ export default function TranscriptionDetail() {
   const [, navigate] = useLocation();
   const { toast } = useToast();
 
-  const { data: transcription, isLoading } = useQuery<Transcription>({
+  const { data: transcription, isLoading, isError } = useQuery<Transcription>({
     queryKey: ["/api/transcriptions", id],
     refetchInterval: (query) => {
+      if (query.state.error) return false;
       const data = query.state.data as Transcription | undefined;
       if (data && (data.status === "completed" || data.status === "failed")) return false;
       return 2000;
     },
+    retry: false,
   });
 
   const deleteMutation = useMutation({
@@ -98,7 +100,7 @@ export default function TranscriptionDetail() {
     );
   }
 
-  if (!transcription) {
+  if (!transcription || isError) {
     return (
       <div className="min-h-screen bg-background flex items-center justify-center">
         <div className="text-center">
