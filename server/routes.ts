@@ -94,17 +94,29 @@ const BROWSER_HEADERS: Record<string, string> = {
   "Connection": "keep-alive",
 };
 
-function fetchUrl(url: string): Promise<string> {
+interface FetchResult {
+  body: string;
+  cookies: string[];
+}
+
+function fetchUrlWithCookies(url: string, existingCookies: string[] = []): Promise<FetchResult> {
   return new Promise((resolve, reject) => {
     const client = url.startsWith("https") ? https : http;
-    const req = client.get(url, { headers: BROWSER_HEADERS }, (res) => {
+    const headers: Record<string, string> = { ...BROWSER_HEADERS };
+    if (existingCookies.length > 0) {
+      headers["Cookie"] = existingCookies.join("; ");
+    }
+    const req = client.get(url, { headers }, (res) => {
+      const setCookies = (res.headers["set-cookie"] || []).map(c => c.split(";")[0]);
+      const allCookies = [...existingCookies, ...setCookies];
+
       if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         if (!isSafeRedirect(res.headers.location)) return reject(new Error("Unsafe redirect blocked"));
-        return fetchUrl(res.headers.location).then(resolve).catch(reject);
+        return fetchUrlWithCookies(res.headers.location, allCookies).then(resolve).catch(reject);
       }
       let data = "";
       res.on("data", (chunk) => { data += chunk; });
-      res.on("end", () => resolve(data));
+      res.on("end", () => resolve({ body: data, cookies: allCookies }));
       res.on("error", reject);
     });
     req.on("error", reject);
@@ -112,13 +124,25 @@ function fetchUrl(url: string): Promise<string> {
   });
 }
 
-function downloadFile(url: string, dest: string): Promise<void> {
+function fetchUrl(url: string): Promise<string> {
+  return fetchUrlWithCookies(url).then(r => r.body);
+}
+
+function downloadFile(url: string, dest: string, referrer?: string, cookies?: string[]): Promise<void> {
   return new Promise((resolve, reject) => {
     const client = url.startsWith("https") ? https : http;
-    const req = client.get(url, { headers: { "User-Agent": BROWSER_UA } }, (res) => {
+    const headers: Record<string, string> = {
+      ...BROWSER_HEADERS,
+      "Accept": "*/*",
+      "Referer": referrer || new URL(url).origin + "/",
+    };
+    if (cookies && cookies.length > 0) {
+      headers["Cookie"] = cookies.join("; ");
+    }
+    const req = client.get(url, { headers }, (res) => {
       if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         if (!isSafeRedirect(res.headers.location)) return reject(new Error("Unsafe redirect blocked"));
-        return downloadFile(res.headers.location, dest).then(resolve).catch(reject);
+        return downloadFile(res.headers.location, dest, referrer, cookies).then(resolve).catch(reject);
       }
       if (res.statusCode && res.statusCode >= 400) {
         return reject(new Error(`HTTP ${res.statusCode}`));
@@ -321,19 +345,24 @@ async function downloadAudioViaScraping(url: string): Promise<{ audioPath: strin
     console.log(`Facebook URL detected, normalized to: ${fetchTargetUrl}`);
   }
 
-  const html = await fetchUrl(fetchTargetUrl);
+  const { body: html, cookies } = await fetchUrlWithCookies(fetchTargetUrl);
   const videoUrl = extractVideoUrlFromHtml(html);
   if (!videoUrl) {
     throw new Error("Could not find a video on this page. The platform may not be supported.");
   }
 
   console.log(`Found video URL: ${videoUrl.substring(0, 100)}...`);
+  console.log(`Cookies captured: ${cookies.length}`);
   const title = extractTitleFromHtml(html);
   const tmpVideo = join(tmpdir(), `video-${randomUUID()}.mp4`);
   const audioPath = join(tmpdir(), `audio-${randomUUID()}.wav`);
 
   try {
-    await downloadFile(videoUrl, tmpVideo);
+    await downloadFile(videoUrl, tmpVideo, fetchTargetUrl, cookies);
+    const fileStats = await stat(tmpVideo).catch(() => null);
+    if (!fileStats || fileStats.size < 1000) {
+      throw new Error("Downloaded file is too small or empty - video may be restricted");
+    }
     await convertToWav(tmpVideo, audioPath);
   } finally {
     await unlink(tmpVideo).catch(() => {});
@@ -350,9 +379,16 @@ async function downloadAudio(url: string): Promise<{ audioPath: string; title: s
     try {
       return await downloadAudioViaScraping(url);
     } catch (scrapeError: any) {
+      console.error(`Scraping also failed: ${scrapeError.message}`);
       if (isFacebookUrl(url)) {
         throw new Error(
           `This Facebook video requires login to access. Facebook restricts most video content to logged-in users. Try sharing the video to a public platform like YouTube instead.`
+        );
+      }
+      const isInstagram = url.includes("instagram.com");
+      if (isInstagram) {
+        throw new Error(
+          `This Instagram video couldn't be downloaded. Instagram may be blocking access. Try a different video or a public YouTube link.`
         );
       }
       throw new Error(
