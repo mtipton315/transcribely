@@ -262,7 +262,10 @@ function convertToWav(inputPath: string, outputPath: string): Promise<void> {
 async function downloadAudioViaYtdlp(url: string): Promise<{ audioPath: string; title: string }> {
   const outputPath = join(tmpdir(), `audio-${randomUUID()}.wav`);
   const titleResult = await new Promise<string>((resolve) => {
-    const proc = spawn("yt-dlp", ["--get-title", "--no-warnings", "--user-agent", BROWSER_UA, url]);
+    const proc = spawn("yt-dlp", [
+      "--get-title", "--no-warnings", "--no-check-certificates",
+      "--geo-bypass", "--user-agent", BROWSER_UA, url,
+    ]);
     let title = "";
     proc.stdout.on("data", (data) => { title += data.toString(); });
     proc.on("close", () => resolve(title.trim() || "Untitled Video"));
@@ -277,6 +280,8 @@ async function downloadAudioViaYtdlp(url: string): Promise<{ audioPath: string; 
       "-o", outputPath.replace(".wav", ".%(ext)s"),
       "--no-playlist",
       "--no-warnings",
+      "--no-check-certificates",
+      "--geo-bypass",
       "--user-agent", BROWSER_UA,
       url,
     ]);
@@ -290,6 +295,106 @@ async function downloadAudioViaYtdlp(url: string): Promise<{ audioPath: string; 
   });
 
   return { audioPath: outputPath, title: titleResult };
+}
+
+async function downloadAudioViaCobalt(url: string): Promise<{ audioPath: string; title: string }> {
+  const cobaltUrl = process.env.COBALT_API_URL;
+  if (!cobaltUrl) {
+    throw new Error("No cobalt API configured");
+  }
+
+  const cobaltApiKey = process.env.COBALT_API_KEY;
+
+  const headers: Record<string, string> = {
+    "Accept": "application/json",
+    "Content-Type": "application/json",
+    "User-Agent": "transcription-app/1.0",
+  };
+  if (cobaltApiKey) {
+    headers["Authorization"] = `Api-Key ${cobaltApiKey}`;
+  }
+
+  const body = JSON.stringify({
+    url,
+    downloadMode: "audio",
+    audioFormat: "wav",
+  });
+
+  const response = await new Promise<string>((resolve, reject) => {
+    const parsedUrl = new URL(cobaltUrl);
+    const client = parsedUrl.protocol === "https:" ? https : http;
+    const req = client.request(
+      {
+        hostname: parsedUrl.hostname,
+        port: parsedUrl.port || (parsedUrl.protocol === "https:" ? 443 : 80),
+        path: (parsedUrl.pathname || "/") + (parsedUrl.search || ""),
+        method: "POST",
+        headers,
+      },
+      (res) => {
+        let data = "";
+        res.on("data", (chunk) => { data += chunk; });
+        res.on("end", () => {
+          if (res.statusCode && res.statusCode >= 400) {
+            reject(new Error(`Cobalt API returned ${res.statusCode}: ${data.slice(0, 200)}`));
+          } else {
+            resolve(data);
+          }
+        });
+        res.on("error", reject);
+      }
+    );
+    req.on("error", reject);
+    req.setTimeout(30000, () => { req.destroy(); reject(new Error("Cobalt API timed out")); });
+    req.write(body);
+    req.end();
+  });
+
+  let result: any;
+  try {
+    result = JSON.parse(response);
+  } catch {
+    throw new Error("Cobalt returned invalid response");
+  }
+
+  if (result.status === "error") {
+    throw new Error(`Cobalt error: ${result.error?.code || "unknown"}`);
+  }
+
+  let downloadUrl: string | null = null;
+  let title = "Untitled Video";
+
+  if (result.status === "tunnel" || result.status === "redirect") {
+    downloadUrl = result.url;
+    if (result.filename) {
+      title = result.filename.replace(/\.[^.]+$/, "").replace(/[-_]/g, " ");
+    }
+  } else if (result.status === "picker" && result.picker?.length > 0) {
+    downloadUrl = result.audio || result.picker[0]?.url;
+    if (result.audioFilename) {
+      title = result.audioFilename.replace(/\.[^.]+$/, "").replace(/[-_]/g, " ");
+    }
+  }
+
+  if (!downloadUrl) {
+    throw new Error("Cobalt returned no download URL");
+  }
+
+  if (!isSafeRedirect(downloadUrl)) {
+    throw new Error("Cobalt returned an unsafe download URL");
+  }
+
+  const tmpAudio = join(tmpdir(), `cobalt-${randomUUID()}.tmp`);
+  const audioPath = join(tmpdir(), `audio-${randomUUID()}.wav`);
+
+  try {
+    await downloadFile(downloadUrl, tmpAudio);
+    await convertToWav(tmpAudio, audioPath);
+  } finally {
+    await unlink(tmpAudio).catch(() => {});
+  }
+
+  return { audioPath, title };
 }
 
 function normalizeFacebookUrl(url: string): string {
@@ -342,29 +447,61 @@ async function downloadAudioViaScraping(url: string): Promise<{ audioPath: strin
   return { audioPath, title };
 }
 
+function getPlatformName(url: string): string {
+  try {
+    const hostname = new URL(url).hostname.toLowerCase();
+    if (hostname.includes("instagram.com")) return "Instagram";
+    if (hostname.includes("facebook.com") || hostname.includes("fb.watch")) return "Facebook";
+    if (hostname.includes("tiktok.com")) return "TikTok";
+    if (hostname.includes("twitter.com") || hostname.includes("x.com")) return "X (Twitter)";
+    if (hostname.includes("reddit.com") || hostname.includes("redd.it")) return "Reddit";
+    if (hostname.includes("youtube.com") || hostname.includes("youtu.be")) return "YouTube";
+    if (hostname.includes("vimeo.com")) return "Vimeo";
+    if (hostname.includes("twitch.tv")) return "Twitch";
+  } catch {}
+  return "this platform";
+}
+
+function getPlatformErrorMessage(url: string): string {
+  const platform = getPlatformName(url);
+
+  switch (platform) {
+    case "Instagram":
+      return "Instagram requires users to be logged in to view most content. This is a restriction Instagram enforces on all server-side access. Try copying the video to YouTube or another public platform, then paste that link here instead.";
+    case "Facebook":
+      return "Facebook restricts most video content to logged-in users. Try sharing the video publicly or uploading it to YouTube, then paste that link here.";
+    case "TikTok":
+      return "This TikTok video couldn't be accessed. It may be private, region-locked, or the link may have expired. Try a different TikTok link or copy the video to YouTube.";
+    case "X (Twitter)":
+      return "This X/Twitter video couldn't be downloaded. The tweet may be private or deleted. Try a public tweet with video.";
+    case "Reddit":
+      return "This Reddit video couldn't be downloaded. Reddit video hosting can be unreliable for external access. Try a different Reddit post or use a YouTube link instead.";
+    default:
+      return `Could not download this video from ${platform}. The content may be private, require login, or the URL may be invalid. Try a public YouTube link instead.`;
+  }
+}
+
 async function downloadAudio(url: string): Promise<{ audioPath: string; title: string }> {
   try {
     return await downloadAudioViaYtdlp(url);
   } catch (ytdlpError: any) {
-    console.log(`yt-dlp failed, trying web scraping fallback: ${ytdlpError.message?.slice(0, 100)}`);
+    console.log(`yt-dlp failed: ${ytdlpError.message?.slice(0, 150)}`);
+
+    if (process.env.COBALT_API_URL) {
+      try {
+        console.log("Trying cobalt API fallback...");
+        return await downloadAudioViaCobalt(url);
+      } catch (cobaltError: any) {
+        console.log(`Cobalt failed: ${cobaltError.message?.slice(0, 150)}`);
+      }
+    }
+
     try {
+      console.log("Trying web scraping fallback...");
       return await downloadAudioViaScraping(url);
     } catch (scrapeError: any) {
-      console.error(`Scraping also failed: ${scrapeError.message}`);
-      if (isFacebookUrl(url)) {
-        throw new Error(
-          `This Facebook video requires login to access. Facebook restricts most video content to logged-in users. Try sharing the video to a public platform like YouTube instead.`
-        );
-      }
-      const isInstagram = url.includes("instagram.com");
-      if (isInstagram) {
-        throw new Error(
-          `This Instagram video couldn't be downloaded. Instagram may be blocking access. Try a different video or a public YouTube link.`
-        );
-      }
-      throw new Error(
-        `Could not access this video. The platform may require login or the URL may be invalid.`
-      );
+      console.error(`All download methods failed for: ${url}`);
+      throw new Error(getPlatformErrorMessage(url));
     }
   }
 }
