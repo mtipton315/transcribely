@@ -25,6 +25,47 @@ const MAX_AUDIO_SIZE = 24 * 1024 * 1024;
 
 const BROWSER_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
+const ALLOWED_DOMAINS = [
+  "youtube.com", "www.youtube.com", "youtu.be", "m.youtube.com",
+  "vimeo.com", "www.vimeo.com", "player.vimeo.com",
+  "instagram.com", "www.instagram.com",
+  "tiktok.com", "www.tiktok.com", "vm.tiktok.com",
+  "twitter.com", "www.twitter.com", "x.com", "www.x.com",
+  "facebook.com", "www.facebook.com", "fb.watch",
+  "reddit.com", "www.reddit.com", "v.redd.it",
+  "twitch.tv", "www.twitch.tv", "clips.twitch.tv",
+  "dailymotion.com", "www.dailymotion.com",
+  "streamable.com", "www.streamable.com",
+  "soundcloud.com", "www.soundcloud.com",
+  "rumble.com", "www.rumble.com",
+  "bitchute.com", "www.bitchute.com",
+  "odysee.com", "www.odysee.com",
+  "loom.com", "www.loom.com",
+];
+
+function isAllowedUrl(urlStr: string): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    const hostname = parsed.hostname.toLowerCase();
+    return ALLOWED_DOMAINS.some(d => hostname === d || hostname.endsWith("." + d));
+  } catch {
+    return false;
+  }
+}
+
+function isSafeRedirect(urlStr: string): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+    const hostname = parsed.hostname.toLowerCase();
+    if (hostname === "localhost" || hostname === "127.0.0.1" || hostname.startsWith("169.254.") || hostname.startsWith("10.") || hostname.startsWith("192.168.") || hostname === "0.0.0.0") return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const BROWSER_HEADERS = {
   "User-Agent": BROWSER_UA,
   "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -39,6 +80,7 @@ function fetchUrl(url: string): Promise<string> {
     const client = url.startsWith("https") ? https : http;
     const req = client.get(url, { headers: BROWSER_HEADERS }, (res) => {
       if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        if (!isSafeRedirect(res.headers.location)) return reject(new Error("Unsafe redirect blocked"));
         return fetchUrl(res.headers.location).then(resolve).catch(reject);
       }
       let data = "";
@@ -56,6 +98,7 @@ function downloadFile(url: string, dest: string): Promise<void> {
     const client = url.startsWith("https") ? https : http;
     const req = client.get(url, { headers: { "User-Agent": BROWSER_UA } }, (res) => {
       if (res.statusCode && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        if (!isSafeRedirect(res.headers.location)) return reject(new Error("Unsafe redirect blocked"));
         return downloadFile(res.headers.location, dest).then(resolve).catch(reject);
       }
       if (res.statusCode && res.statusCode >= 400) {
@@ -301,6 +344,10 @@ export async function registerRoutes(
         return res.status(400).json({ error: parsed.error.errors[0]?.message || "Invalid input" });
       }
       const { url } = parsed.data;
+
+      if (!isAllowedUrl(url)) {
+        return res.status(400).json({ error: "This platform is not supported. Supported: YouTube, Vimeo, Instagram, TikTok, X/Twitter, Facebook, Reddit, Twitch, Dailymotion, Streamable, SoundCloud, Rumble, Loom, and more." });
+      }
 
       const transcription = await storage.createTranscription({
         url,
