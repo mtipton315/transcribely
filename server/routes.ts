@@ -54,25 +54,44 @@ function isAllowedUrl(urlStr: string): boolean {
   }
 }
 
+function isPrivateIp(hostname: string): boolean {
+  if (hostname === "localhost" || hostname === "127.0.0.1" || hostname === "0.0.0.0" || hostname === "[::1]") return true;
+  if (hostname.startsWith("169.254.") || hostname.startsWith("10.") || hostname.startsWith("192.168.")) return true;
+  const match172 = hostname.match(/^172\.(\d+)\./);
+  if (match172) {
+    const second = parseInt(match172[1], 10);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
 function isSafeRedirect(urlStr: string): boolean {
   try {
     const parsed = new URL(urlStr);
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
     const hostname = parsed.hostname.toLowerCase();
-    if (hostname === "localhost" || hostname === "127.0.0.1" || hostname.startsWith("169.254.") || hostname.startsWith("10.") || hostname.startsWith("192.168.") || hostname === "0.0.0.0") return false;
+    if (isPrivateIp(hostname)) return false;
     return true;
   } catch {
     return false;
   }
 }
 
-const BROWSER_HEADERS = {
+const BROWSER_HEADERS: Record<string, string> = {
   "User-Agent": BROWSER_UA,
-  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-  "Accept-Language": "en-US,en;q=0.5",
+  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+  "Accept-Language": "en-US,en;q=0.9",
+  "Accept-Encoding": "identity",
   "Sec-Fetch-Dest": "document",
   "Sec-Fetch-Mode": "navigate",
   "Sec-Fetch-Site": "none",
+  "Sec-Fetch-User": "?1",
+  "Upgrade-Insecure-Requests": "1",
+  "sec-ch-ua": '"Not_A Brand";v="8", "Chromium";v="120", "Google Chrome";v="120"',
+  "sec-ch-ua-mobile": "?0",
+  "sec-ch-ua-platform": '"Windows"',
+  "DNT": "1",
+  "Connection": "keep-alive",
 };
 
 function fetchUrl(url: string): Promise<string> {
@@ -114,21 +133,81 @@ function downloadFile(url: string, dest: string): Promise<void> {
   });
 }
 
+function decodeUnicodeEscapes(str: string): string {
+  return str
+    .replace(/\\u0026/g, "&")
+    .replace(/\\\//g, "/")
+    .replace(/%253D/g, "%3D")
+    .replace(/\\u00253D/g, "=")
+    .replace(/\\u003C/g, "<")
+    .replace(/\\u003E/g, ">")
+    .replace(/\\u002F/g, "/");
+}
+
+function isFacebookUrl(url: string): boolean {
+  try {
+    const hostname = new URL(url).hostname.toLowerCase();
+    return hostname.includes("facebook.com") || hostname.includes("fb.watch");
+  } catch {
+    return false;
+  }
+}
+
+function extractFacebookVideoFromJson(html: string): string | null {
+  const sjsBlocks = html.match(/data-sjs>(\{.*?ScheduledServerJS.*?\})<\/script>/g);
+  if (!sjsBlocks) return null;
+
+  for (const rawBlock of sjsBlocks) {
+    const jsonMatch = rawBlock.match(/data-sjs>(\{.*\})<\/script>/);
+    if (!jsonMatch) continue;
+
+    try {
+      const jsonStr = jsonMatch[1];
+      const data = JSON.parse(jsonStr);
+      const asStr = JSON.stringify(data);
+
+      for (const key of ["playable_url_quality_hd", "playable_url", "browser_native_hd_url", "browser_native_sd_url"]) {
+        const regex = new RegExp(`"${key}"\\s*:\\s*"(https?[^"]+)"`, "g");
+        let match;
+        while ((match = regex.exec(asStr)) !== null) {
+          const url = decodeUnicodeEscapes(match[1]);
+          if (url.includes("fbcdn") || url.includes("video") || url.includes(".mp4")) {
+            return url;
+          }
+        }
+      }
+
+      const progRegex = /"progressive_url"\s*:\s*"(https?[^"]+)"/g;
+      let progMatch;
+      while ((progMatch = progRegex.exec(asStr)) !== null) {
+        return decodeUnicodeEscapes(progMatch[1]);
+      }
+    } catch {
+      continue;
+    }
+  }
+
+  return null;
+}
+
 function extractVideoUrlFromHtml(html: string): string | null {
+  const fbVideo = extractFacebookVideoFromJson(html);
+  if (fbVideo) return fbVideo;
+
   const ogVideoMatch = html.match(/<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["']([^"']+)["']/i)
     || html.match(/<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:video(?::secure_url)?["']/i);
   if (ogVideoMatch) return ogVideoMatch[1];
 
   const videoVersionsMatch = html.match(/"video_versions"\s*:\s*\[.*?"url"\s*:\s*"([^"]+)"/);
   if (videoVersionsMatch) {
-    return videoVersionsMatch[1].replace(/\\u0026/g, "&").replace(/\\\//g, "/").replace(/%253D/g, "%3D").replace(/\\u00253D/g, "=");
+    return decodeUnicodeEscapes(videoVersionsMatch[1]);
   }
 
   const videoSrcMatch = html.match(/"video_url"\s*:\s*"([^"]+)"/i)
     || html.match(/"playback_url"\s*:\s*"([^"]+)"/i)
     || html.match(/"contentUrl"\s*:\s*"([^"]+)"/i);
   if (videoSrcMatch) {
-    return videoSrcMatch[1].replace(/\\u0026/g, "&").replace(/\\\//g, "/");
+    return decodeUnicodeEscapes(videoSrcMatch[1]);
   }
 
   return null;
@@ -213,13 +292,42 @@ async function downloadAudioViaYtdlp(url: string): Promise<{ audioPath: string; 
   return { audioPath: outputPath, title: titleResult };
 }
 
+function normalizeFacebookUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const hostname = parsed.hostname.toLowerCase();
+    if (hostname === "fb.watch") {
+      return url;
+    }
+    if (hostname.includes("facebook.com")) {
+      const reelMatch = parsed.pathname.match(/\/reel\/(\d+)/);
+      if (reelMatch) {
+        return `https://www.facebook.com/reel/${reelMatch[1]}`;
+      }
+      const watchV = parsed.searchParams.get("v");
+      if (watchV) {
+        return `https://www.facebook.com/watch/?v=${watchV}`;
+      }
+    }
+  } catch {}
+  return url;
+}
+
 async function downloadAudioViaScraping(url: string): Promise<{ audioPath: string; title: string }> {
-  const html = await fetchUrl(url);
+  let fetchTargetUrl = url;
+  
+  if (isFacebookUrl(url)) {
+    fetchTargetUrl = normalizeFacebookUrl(url);
+    console.log(`Facebook URL detected, normalized to: ${fetchTargetUrl}`);
+  }
+
+  const html = await fetchUrl(fetchTargetUrl);
   const videoUrl = extractVideoUrlFromHtml(html);
   if (!videoUrl) {
     throw new Error("Could not find a video on this page. The platform may not be supported.");
   }
 
+  console.log(`Found video URL: ${videoUrl.substring(0, 100)}...`);
   const title = extractTitleFromHtml(html);
   const tmpVideo = join(tmpdir(), `video-${randomUUID()}.mp4`);
   const audioPath = join(tmpdir(), `audio-${randomUUID()}.wav`);
@@ -242,6 +350,11 @@ async function downloadAudio(url: string): Promise<{ audioPath: string; title: s
     try {
       return await downloadAudioViaScraping(url);
     } catch (scrapeError: any) {
+      if (isFacebookUrl(url)) {
+        throw new Error(
+          `This Facebook video requires login to access. Facebook restricts most video content to logged-in users. Try sharing the video to a public platform like YouTube instead.`
+        );
+      }
       throw new Error(
         `Could not access this video. The platform may require login or the URL may be invalid.`
       );
