@@ -43,7 +43,7 @@ function StatusBadge({ status }: { status: string }) {
       return (
         <Badge variant="secondary">
           <Loader2 className="w-3 h-3 mr-1 animate-spin" />
-          Downloading
+          Fetching
         </Badge>
       );
     case "transcribing":
@@ -156,7 +156,7 @@ function TranscriptViewer({
         <div className="text-center">
           <p className="font-medium text-lg">
             {transcription.status === "downloading"
-              ? "Downloading video..."
+              ? "Fetching audio from URL..."
               : transcription.status === "transcribing"
               ? "Transcribing audio..."
               : "Processing..."}
