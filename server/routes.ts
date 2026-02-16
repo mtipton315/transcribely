@@ -12,6 +12,7 @@ import { z } from "zod";
 import https from "https";
 import http from "http";
 import querystring from "querystring";
+import puppeteer from "puppeteer-core";
 
 const submitUrlSchema = z.object({
   url: z.string().url("Please provide a valid URL"),
@@ -601,6 +602,172 @@ function makeInstagramGraphQLRequest(shortcode: string, cookies: string, csrfTok
   });
 }
 
+async function downloadAudioViaBrowser(url: string): Promise<{ audioPath: string; title: string }> {
+  console.log("Launching headless browser to capture video...");
+  const browser = await puppeteer.launch({
+    executablePath: "/nix/store/zi4f80l169xlmivz8vja8wlphq74qqk0-chromium-125.0.6422.141/bin/chromium",
+    headless: true,
+    args: [
+      "--no-sandbox",
+      "--disable-setuid-sandbox",
+      "--disable-dev-shm-usage",
+      "--disable-gpu",
+      "--disable-extensions",
+      "--no-first-run",
+      "--no-zygote",
+      "--single-process",
+      "--autoplay-policy=no-user-gesture-required",
+    ],
+  });
+
+  const audioPath = join(tmpdir(), `audio-${randomUUID()}.wav`);
+  let title = "Video";
+
+  try {
+    const shortcode = extractInstagramShortcode(url);
+
+    const page = await browser.newPage();
+    await page.setUserAgent(BROWSER_UA);
+    await page.setViewport({ width: 1080, height: 1920 });
+
+    const streamChunks = new Map<string, Buffer[]>();
+    let totalBuffered = 0;
+    const MAX_BUFFER_BYTES = 50 * 1024 * 1024;
+    let lastChunkTime = Date.now();
+
+    page.on("response", async (res) => {
+      try {
+        const contentType = res.headers()["content-type"] || "";
+        if (contentType.includes("video/") && res.status() === 200 && totalBuffered < MAX_BUFFER_BYTES) {
+          const buf = await res.buffer();
+          const resUrl = res.url();
+          const baseUrl = resUrl.split("?")[0];
+          if (!streamChunks.has(baseUrl)) streamChunks.set(baseUrl, []);
+          streamChunks.get(baseUrl)!.push(buf);
+          totalBuffered += buf.length;
+          lastChunkTime = Date.now();
+          const boxType = buf.length >= 8 ? buf.slice(4, 8).toString("ascii") : "?";
+          console.log(`Browser chunk: ${boxType} ${buf.length}b (total: ${(totalBuffered / 1024).toFixed(0)}KB)`);
+        }
+      } catch {}
+    });
+
+    const directUrl = shortcode
+      ? `https://www.instagram.com/reel/${shortcode}/`
+      : url;
+
+    console.log(`Browser navigating to: ${directUrl}`);
+    await page.goto(directUrl, { waitUntil: "networkidle2", timeout: 45000 });
+
+    const pageTitle = await page.title();
+    if (pageTitle && pageTitle.length > 3 && pageTitle.toLowerCase() !== "instagram") {
+      title = pageTitle.replace(/ on Instagram.*$/i, "").replace(/ \| Instagram$/i, "").trim() || title;
+    }
+
+    try {
+      const captionText = await page.evaluate(() => {
+        const metaDesc = document.querySelector('meta[property="og:title"], meta[name="description"]');
+        if (metaDesc) {
+          const content = metaDesc.getAttribute("content") || "";
+          if (content.length > 5 && content.length < 150) return content;
+        }
+        const spans = Array.from(document.querySelectorAll("span"));
+        for (const span of spans) {
+          const text = span.innerText?.trim();
+          if (text && text.length > 10 && text.length < 120 && !text.includes("Log In") && !text.includes("Sign Up")) {
+            return text;
+          }
+        }
+        return "";
+      });
+      if (captionText && captionText.length > 5) {
+        title = captionText.length > 80 ? captionText.substring(0, 77) + "..." : captionText;
+      }
+    } catch {}
+
+    try {
+      await page.evaluate(() => {
+        const video = document.querySelector("video");
+        if (video) {
+          video.muted = false;
+          video.currentTime = 0;
+          video.play();
+        }
+        const playBtn = document.querySelector('[aria-label="Play"], [role="button"]');
+        if (playBtn) (playBtn as HTMLElement).click();
+      });
+      const waitForChunks = async (maxWaitMs: number, idleMs: number) => {
+        const deadline = Date.now() + maxWaitMs;
+        while (Date.now() < deadline) {
+          await new Promise(r => setTimeout(r, 1000));
+          if (totalBuffered > 0 && Date.now() - lastChunkTime > idleMs) break;
+        }
+      };
+      await waitForChunks(30000, 3000);
+    } catch {}
+
+    await page.close().catch(() => {});
+
+    const assembleAndConvert = async (): Promise<boolean> => {
+      for (const [baseUrl, chunks] of streamChunks) {
+        if (chunks.length < 2) continue;
+        const hasFtyp = chunks.some(c => c.length >= 8 && c.slice(4, 8).toString("ascii") === "ftyp");
+        if (!hasFtyp) continue;
+
+        const combined = Buffer.concat(chunks);
+        const tmpStream = join(tmpdir(), `stream-${randomUUID()}.mp4`);
+        try {
+          await writeFile(tmpStream, combined);
+          const { execSync } = await import("child_process");
+          const probeOut = execSync(
+            `ffprobe -v error -show_streams -of json "${tmpStream}"`,
+            { timeout: 5000 }
+          ).toString();
+          const info = JSON.parse(probeOut);
+          const hasAudio = info.streams?.some((s: any) => s.codec_type === "audio");
+
+          if (hasAudio) {
+            console.log(`Found audio stream: ${combined.length}b from ...${baseUrl.slice(-40)}`);
+            await convertToWav(tmpStream, audioPath);
+            await unlink(tmpStream).catch(() => {});
+            return true;
+          }
+          await unlink(tmpStream).catch(() => {});
+        } catch {
+          await unlink(tmpStream).catch(() => {});
+        }
+      }
+
+      for (const [baseUrl, chunks] of streamChunks) {
+        if (chunks.length < 2) continue;
+        const hasFtyp = chunks.some(c => c.length >= 8 && c.slice(4, 8).toString("ascii") === "ftyp");
+        if (!hasFtyp) continue;
+
+        const combined = Buffer.concat(chunks);
+        const tmpStream = join(tmpdir(), `stream-${randomUUID()}.mp4`);
+        try {
+          await writeFile(tmpStream, combined);
+          await convertToWav(tmpStream, audioPath);
+          await unlink(tmpStream).catch(() => {});
+          console.log(`Converted video stream to audio: ${combined.length}b`);
+          return true;
+        } catch {
+          await unlink(tmpStream).catch(() => {});
+        }
+      }
+      return false;
+    };
+
+    if (await assembleAndConvert()) {
+      return { audioPath, title };
+    }
+
+    throw new Error("Browser could not capture playable video data");
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
 function fetchInstagramProxyData(shortcode: string): Promise<{ videoUrl: string; title: string }> {
   return new Promise((resolve, reject) => {
     https.get(
@@ -781,6 +948,14 @@ async function downloadAudio(url: string): Promise<{ audioPath: string; title: s
       console.log("Trying web scraping fallback...");
       return await downloadAudioViaScraping(url);
     } catch (scrapeError: any) {
+      console.log(`Web scraping failed: ${(scrapeError as Error).message?.slice(0, 150)}`);
+    }
+
+    try {
+      console.log("Trying headless browser capture...");
+      return await downloadAudioViaBrowser(url);
+    } catch (browserError: any) {
+      console.log(`Browser capture failed: ${browserError.message?.slice(0, 150)}`);
       console.error(`All download methods failed for: ${url}`);
       throw new Error(getPlatformErrorMessage(url));
     }

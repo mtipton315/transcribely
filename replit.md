@@ -93,10 +93,12 @@ Audio download uses a multi-fallback strategy:
 1. **yt-dlp** — Primary method, works for YouTube, Vimeo, and many platforms
 2. **Instagram API extraction** — For Instagram URLs only: tries direct GraphQL API, then gram-grabberz proxy with 3 retries
 3. **Cobalt API** — Optional fallback if `COBALT_API_URL` is configured
-4. **Web scraping** — Last resort, fetches page HTML and extracts video URLs with session cookies
+4. **Web scraping** — Fetches page HTML and extracts video URLs with session cookies
+5. **Headless browser capture** — Uses Puppeteer with headless Chromium to navigate to Instagram pages, intercepts fragmented MP4 (fMP4) network responses, groups chunks by stream URL, assembles complete streams (ftyp + sidx + moof segments), identifies the audio stream via ffprobe, and converts to WAV. Has 50MB memory cap and smart idle-based wait logic.
 
 ### Instagram Limitations
 - Instagram aggressively blocks server-side access from cloud IPs (returns 401 "require_login")
 - Direct GraphQL API and yt-dlp both fail from Replit's IP range
 - gram-grabberz proxy works via Vercel IPs but has rate limits (resets after a few minutes)
 - Instagram CDN URLs are session-locked; downloads require matching cookies/headers
+- Headless browser capture works reliably by intercepting fMP4 stream segments during video playback
